@@ -18,14 +18,15 @@ import { resolveTaskType } from '../lib/task-type.js';
 import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
 import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker } from '../lib/tool-call-rescue.js';
+import { repairDanglingToolCalls } from '../lib/tool-call-repair.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { convertDocumentBlock, documentRejectionMessage } from '../lib/anthropic-documents.js';
 import { isClientAbortError, newClientAbortError, newHedgeAbortError, isUpstreamClassificationOutput } from '../lib/error-classify.js';
 import { logRequest } from '../lib/request-log.js';
-import { extractApiToken, getStickyModel, setStickyModel, providerSafeStop, sessionIdentityMessages } from './proxy.js';
+import { extractApiToken, getStickyModel, setStickyModel, getSessionKey, providerSafeStop, sessionIdentityMessages, sessionScopeFor, isStickySideRequest, type SessionScope } from './proxy.js';
 import { runFallbackLoop, newFallbackState, fallbackRoutingTokens, recordUpstreamSuccess, type ExhaustionBody, setFallbackHeaders, setExhaustionHeaders, type AttemptRecord, type FallbackState, REASONING_HOLD_MAX_MS } from '../lib/fallback-loop.js';
 import { routedViaValue } from '../lib/header-value.js';
-import { startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
+import { keepalivePinger, startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
 import { applyTokenBudget, tokenBudgetMessage } from '../lib/guardrails.js';
 import { resolveAnthropicModel, claudeFamilyDiscoveryEntries } from '../services/anthropic-map.js';
 import { isUnifyEnabled, getModelGroups, resolveRequestedIdForDispatch } from '../services/model-groups.js';
@@ -193,6 +194,13 @@ export function extractAnthropicCompat(
 }
 
 function sendError(res: Response, status: number, errorType: string, message: string): void {
+  // Bug 6: after a keep-alive ping the headers are on the wire; the error can
+  // only travel as the stream's own error event.
+  if (res.headersSent) {
+    writeSse(res, 'error', { type: 'error', error: { type: errorType, message } });
+    try { res.end(); } catch { /* socket gone */ }
+    return;
+  }
   res.status(status).json({ type: 'error', error: { type: errorType, message } });
 }
 
@@ -216,7 +224,7 @@ function anthropicErrorType(body: ExhaustionBody): string {
 // error object are ignored by Anthropic SDKs, so this stays wire-compatible.
 function sendExhaustion(res: Response, body: ExhaustionBody): void {
   setExhaustionHeaders(res, body);
-  res.status(body.status).json({
+  const payload = {
     type: 'error',
     error: {
       type: anthropicErrorType(body),
@@ -224,7 +232,14 @@ function sendExhaustion(res: Response, body: ExhaustionBody): void {
       ...(body.code ? { code: body.code } : {}),
       ...(body.retryAtMs != null ? { retryAtMs: body.retryAtMs } : {}),
     },
-  });
+  };
+  // Bug 6: after a keep-alive ping only an SSE error event can carry it.
+  if (res.headersSent) {
+    writeSse(res, 'error', payload);
+    try { res.end(); } catch { /* socket gone */ }
+    return;
+  }
+  res.status(body.status).json(payload);
 }
 
 function newMessageId(): string {
@@ -529,12 +544,34 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
   }
   let { messages } = converted;
   const { tools, tool_choice, hasImage, wantsTools } = converted;
+  // Client-disconnect fan-out: the flag stops the loop before the NEXT
+  // attempt; the AbortController (threaded to the provider as
+  // CompletionOptions.signal) additionally cancels the IN-FLIGHT upstream
+  // fetch and any body/stream read, so tokens stop burning and the in-flight
+  // lease frees immediately. 'close' also fires on normal completion —
+  // writableEnded distinguishes a real disconnect.
+  // Registered before the first await (image normalization below): a client
+  // that hangs up while the request is being prepared is noticed too.
+  let clientGone = false;
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientGone = true;
+      clientAbort.abort(newClientAbortError());
+    }
+  });
   // Downscale over-threshold inline images before compression/estimation so
   // the budget, routing, and upstream transfer all see the shrunk bytes
   // (see lib/image-normalize.ts). The cache-control detection below reads the
   // RAW wire body, and normalization mutates urls in place keeping the blocks
   // (and any cache_control on them) intact — neither is disturbed.
   await normalizeMessageImages(messages);
+  // The client may have hung up while the images were being resized: route
+  // nothing and spend no attempt on a socket nobody reads.
+  if (clientGone) {
+    console.log('[Anthropic] client disconnected before routing; not starting the fallback loop');
+    return;
+  }
   const systemHasCacheControl = Array.isArray(body.system)
     && body.system.some(block => block && typeof block === 'object' && 'cache_control' in block);
   const messageHasCacheControl = body.messages.some(message =>
@@ -558,6 +595,13 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
   // turn follows it and cannot override it. Neutral no-op for the unified key
   // and for profiles without a prompt.
   messages = prependSystemPrompt(messages, auth.systemPrompt);
+
+  // Bug 3: close tool_use blocks left without a tool_result before routing.
+  const toolCallRepair = repairDanglingToolCalls(messages);
+  if (toolCallRepair.repaired > 0) {
+    messages = toolCallRepair.messages;
+    console.log(`[anthropic] closed ${toolCallRepair.repaired} dangling tool call(s) with a synthetic result`);
+  }
 
   const estimatedInputTokens = estimateInputTokens(messages, tools);
   const imageCount = messages.reduce((n, m) =>
@@ -634,9 +678,12 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
 
   // Session affinity: Claude Code stamps every request in a session with
   // X-Claude-Code-Session-Id. When auto-routing, stick the whole session to one
-  // model so it doesn't flap between free providers mid-conversation.
-  const rawSession = req.headers['x-claude-code-session-id'] ?? req.headers['x-session-id'];
-  const sessionId = Array.isArray(rawSession) ? rawSession[0] : rawSession;
+  // model so it doesn't flap between free providers mid-conversation. The scope
+  // adds the credential and the subagent lane (x-claude-code-agent-id), since
+  // subagents share their parent's session id (Bug 2).
+  const sessionScope = sessionScopeFor(req, auth, { tools });
+  // Compaction and tool-less side calls read the sticky model but never write it.
+  const stickySideRequest = isStickySideRequest(req, tools);
 
   // Same-model cross-provider failover (#932). A pin resolves to ONE catalog
   // row, and until now that row was the only thing the request preferred: when
@@ -689,11 +736,11 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
     // The strict chain already fixes the model; the only preference left is
     // which member served this session last. Passing a non-member would make
     // routeRequest splice an off-group model into the chain and break the pin.
-    const sticky = getStickyModel(sessionMessages, sessionId, stickyScope);
+    const sticky = getStickyModel(sessionMessages, sessionScope, stickyScope);
     preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
   }
   if (preferredModel == null && !groupChain) {
-    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionId, strategyKey), resolvedChain?.chain);
+    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionScope, strategyKey), resolvedChain?.chain);
   }
 
   // Thin adapter over the shared fallback loop (lib/fallback-loop.ts): the
@@ -708,25 +755,18 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
   state.wantsTools = wantsTools;
   state.estimatedTotalTokens = estimatedTotal;
   const attemptLog: AttemptRecord[] = [];
-  // Client-disconnect fan-out: the flag stops the loop before the NEXT
-  // attempt; the AbortController (threaded to the provider as
-  // CompletionOptions.signal) additionally cancels the IN-FLIGHT upstream
-  // fetch and any body/stream read, so tokens stop burning and the in-flight
-  // lease frees immediately. 'close' also fires on normal completion —
-  // writableEnded distinguishes a real disconnect.
-  let clientGone = false;
-  const clientAbort = new AbortController();
+  // Client disconnects: clientGone / clientAbort, registered before the image
+  // normalization above.
   // Fallback-v2 hedging: the loop aborts this controller (via abortInFlight)
   // when the wall-clock retry budget expires mid-attempt, canceling the
   // in-flight upstream instead of waiting for a stalled attempt to time out.
   const hedgeAbort = new AbortController();
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      clientGone = true;
-      clientAbort.abort(newClientAbortError());
-    }
-  });
-  const dispatchOptions = { ...completionOptions, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]) };
+  const dispatchOptions = {
+    ...completionOptions,
+    signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]),
+    // Scopes per-conversation provider state (Google's thought signatures).
+    sessionKey: getSessionKey(sessionMessages, sessionScope) || undefined,
+  };
 
   // Decision routing (#1354): with the 'decision' strategy on, a decision
   // model picks which preset (Smartest / Fastest / Balanced / Most reliable)
@@ -758,7 +798,7 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
         try {
           await streamCompletion(res, route, messages, routeOptions, {
             start, attempt, attemptLog, clientGone: () => clientGone, requestedModel, estimatedInputTokens, tools, pinnedModelId,
-            sessionId, sessionMessages, pinned: resolved.pinned, stickyScope, strategyKey, disarmHedge: dispatchCtx.disarmHedge, state,
+            sessionScope, stickySideRequest, sessionMessages, pinned: resolved.pinned, stickyScope, strategyKey, disarmHedge: dispatchCtx.disarmHedge, state,
           });
           return 'done';
         } catch (err: any) {
@@ -839,7 +879,7 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
       // Remember this model for the rest of the auto-routed session. A pin used
       // to make this a no-op (the pin fixed the model); a group pin still has a
       // provider choice to remember, recorded under the group's own scope.
-      if (!resolved.pinned || stickyScope) setStickyModel(sessionMessages, route.modelDbId, sessionId, stickyScope ?? strategyKey);
+      if ((!resolved.pinned || stickyScope) && !stickySideRequest) setStickyModel(sessionMessages, route.modelDbId, sessionScope, stickyScope ?? strategyKey);
 
       const anthropicResponse: AnthropicMessageResponse = {
         id: newMessageId(),
@@ -894,7 +934,9 @@ interface StreamCtx {
   estimatedInputTokens: number;
   tools?: ChatToolDefinition[];
   pinnedModelId: string | null;
-  sessionId?: string;
+  sessionScope: SessionScope;
+  /** Side call (compaction, tool-less): never writes the sticky model. */
+  stickySideRequest: boolean;
   /** Pre-compression messages that key the sticky session (#1889). */
   sessionMessages: ChatMessage[];
   pinned: boolean;
@@ -945,6 +987,7 @@ async function streamCompletion(
   // committed on the first non-empty text and had no dialect rescue at all).
   let dialectMode: 'undecided' | 'passthrough' | 'dialect' = 'undecided';
   let heldText = '';
+  let upstreamAlive = false;
 
   const ensureMessageStart = () => {
     if (messageStarted) return;
@@ -970,6 +1013,8 @@ async function streamCompletion(
   let headersSentEarly = false;
   const sendSseHeaders = () => {
     if (headersSentEarly) return;
+    // Bug 6: an earlier attempt's keep-alive ping already sent them.
+    if (res.headersSent) { headersSentEarly = true; return; }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -978,21 +1023,18 @@ async function streamCompletion(
     headersSentEarly = true;
   };
 
-  // #1642: optional heartbeat for the silent reasoning window. The Anthropic
-  // streaming protocol carries a native ping event, so no fake frame is
-  // needed. Once it fires the attempt is committed to the wire and can no
-  // longer fail over invisibly — that is the trade STREAM_KEEPALIVE_MS opts
-  // into (off by default).
+  // #1642: heartbeat for the silent reasoning window, with the protocol's
+  // native ping event. A ping carries no content: it neither commits the
+  // response nor disarms the retry budget, and an attempt that fails after
+  // one still fails over on the same stream (Bug 6). Upstream SSE comments
+  // are forwarded as pings too.
   let streamSettled = false;
-  const keepaliveStop = startStreamKeepalive(streamKeepaliveMs(),
-    () => streamSettled,
-    () => {
-      sendSseHeaders();
-      // Bytes on the wire = the response can no longer fail over invisibly;
-      // stop the retry budget from cancelling it.
-      ctx.disarmHedge();
-      writeSse(res, 'ping', { type: 'ping' });
-    });
+  const keepaliveMs = streamKeepaliveMs();
+  const ping = keepalivePinger(keepaliveMs, () => streamSettled || ctx.clientGone(), () => {
+    sendSseHeaders();
+    writeSse(res, 'ping', { type: 'ping' });
+  });
+  const keepaliveStop = startStreamKeepalive(keepaliveMs, () => streamSettled, ping);
 
   // Reasoning output (delta.reasoning_content from providers / the <think>
   // extractor, delta.reasoning from Ollama-style upstreams) is buffered and
@@ -1026,7 +1068,7 @@ async function streamCompletion(
   };
 
   try {
-    const gen = route.provider.streamChatCompletion(route.apiKey, messages, route.modelId, options);
+    const gen = route.provider.streamChatCompletion(route.apiKey, messages, route.modelId, { ...options, onSseComment: ping });
 
     for await (const chunk of gen) {
       if (ctx.clientGone()) break; // client hung up: stop pulling; reader.cancel() aborts upstream
@@ -1074,6 +1116,18 @@ async function streamCompletion(
       // `reasoning`); the shared <think> extractor emits reasoning_content.
       const reasoningDelta = choice.delta?.reasoning_content ?? choice.delta?.reasoning;
       if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) reasoningBuf += reasoningDelta;
+
+      // Bug 5: the first upstream token of any kind (text, reasoning or a
+      // buffered tool-call delta) proves the attempt alive, so the retry
+      // budget must stop treating it as silent and cutting it.
+      if (!upstreamAlive && (
+        (choice.delta?.tool_calls?.length ?? 0) > 0
+        || (typeof reasoningDelta === 'string' && reasoningDelta.length > 0)
+        || (typeof choice.delta?.content === 'string' && choice.delta.content.length > 0)
+      )) {
+        upstreamAlive = true;
+        ctx.disarmHedge();
+      }
       // #1642: long reasoning with nothing streamed yet: commit and ping.
       if (reasoningBuf.length > 0 && !textBlockOpen && Date.now() - quietSince >= REASONING_HOLD_MAX_MS) {
         ensureMessageStart();
@@ -1223,7 +1277,7 @@ async function streamCompletion(
     res.end();
 
     recordUpstreamSuccess(route, upstreamUsage?.total_tokens ?? inputTokens + outputTokens, ctx.state);
-    if (!ctx.pinned || ctx.stickyScope) setStickyModel(ctx.sessionMessages, route.modelDbId, ctx.sessionId, ctx.stickyScope ?? ctx.strategyKey);
+    if ((!ctx.pinned || ctx.stickyScope) && !ctx.stickySideRequest) setStickyModel(ctx.sessionMessages, route.modelDbId, ctx.sessionScope, ctx.stickyScope ?? ctx.strategyKey);
     logRequest(route.platform, route.modelId, route.keyId, 'success', inputTokens, outputTokens, Date.now() - ctx.start, null, null, ctx.pinnedModelId, null, 'http');
   } catch (err: any) {
     if (err instanceof StreamAlreadyStarted) throw err;
@@ -1233,10 +1287,9 @@ async function streamCompletion(
     // stops the ladder without benching or an error log row (the socket is
     // gone; nothing to render).
     if (isClientAbortError(err)) throw err;
-    // messageStarted = real content went out. headersSentEarly also counts: a
-    // #1642 keep-alive ping flushed the SSE headers, so this attempt is on the
-    // wire and can no longer fail over invisibly.
-    if (messageStarted || headersSentEarly) {
+    // messageStarted = real content went out. A keep-alive ping alone does
+    // not count (Bug 6): the next attempt can still answer on this stream.
+    if (messageStarted) {
       // Real payload already reached the client — finish the SSE response
       // honestly instead of leaving Claude Code hanging, and stop the retry loop.
       writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message: `Provider error (${route.displayName}): stream interrupted` } });

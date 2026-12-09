@@ -22,6 +22,7 @@ import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker } from '../lib/tool-call-rescue.js';
+import { repairDanglingToolCalls } from '../lib/tool-call-repair.js';
 import { getContextHandoffMode, recordIncomingMessages, maybeInjectContextHandoff, recordSuccessfulModel, hasPriorModel, HANDOFF_MAX_TOKENS } from '../services/context-handoff.js';
 import { isFusionModel, runFusion, fusionConfigSchema, FusionError, FUSION_MODEL_ID } from '../services/fusion.js';
 import { isRetryableError, isPaymentRequiredError, isModelNotFoundError, isModelAccessForbiddenError, isClientAbortError, newClientAbortError, newHedgeAbortError, isUpstreamClassificationOutput } from '../lib/error-classify.js';
@@ -41,7 +42,7 @@ import { buildModelListing, servableContextWindow, type NormalizedModel } from '
 import { claudeFamilyDiscoveryEntries, resolveListedClaudeAlias } from '../services/anthropic-map.js';
 import { compressRequest, formatCompressionHeader } from '../services/compression/pipeline.js';
 import { applyDecisionRouting, routingStrategyHeader } from '../services/routing-decision.js';
-import { startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
+import { keepalivePinger, startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
 
 export const proxyRouter = Router();
 
@@ -112,6 +113,14 @@ export function getRequestGroupId(req: Request): string {
 
 function shortRequestId(requestId: string): string {
   return requestId.replace(/-/g, '').slice(0, 6);
+}
+
+/** A tool-call id we mint ourselves (the upstream sent none, or we rescued the
+ *  call from text). A per-turn counter (call_rescued_1) repeated on every turn,
+ *  so one conversation could hold the same id twice and a result could be
+ *  matched to the wrong call. Kept short, like a provider-minted id. */
+export function syntheticToolCallId(label: string): string {
+  return `call_${label}_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
 }
 
 /**
@@ -272,11 +281,140 @@ export function sessionIdentityMessages(messages: ChatMessage[]): ChatMessage[] 
   if (firstUserIndex !== -1) {
     const firstUser = out[firstUserIndex]!;
     out[firstUserIndex] = { ...firstUser, content: contentToString(firstUser.content ?? '') };
+    // The leading system prompt is part of the header-less fingerprint
+    // (scopedSessionKey), so it is snapshotted for the same reason.
+    for (let i = 0; i < firstUserIndex; i++) {
+      const message = out[i]!;
+      if (message.role === 'system') out[i] = { ...message, content: contentToString(message.content ?? '') };
+    }
   }
   return out;
 }
 
-function getSessionKey(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string): string {
+/**
+ * Who a conversation belongs to (Bug 2). Sticky routing, reasoning replay and
+ * context handoff are all keyed by it. Without the credential and the agent
+ * lane, Claude Code subagents (which share their parent's session id), Codex
+ * sub-threads, and header-less clients that open with the same text all
+ * landed on one key and overwrote or read each other's state.
+ */
+export interface SessionScope {
+  /** The authenticated credential: 'unified' or 'profile:<id>'. */
+  credential: string;
+  /** Client session id from a header or the body's prompt_cache_key. */
+  session?: string;
+  /** Agent lane inside the session: the sub-agent or thread id, else 'main'. */
+  lane: string;
+  /** The request's tool names, part of the header-less fingerprint. */
+  toolNames: string[];
+}
+
+// Session headers in precedence order. Claude Code: x-claude-code-session-id;
+// Codex: session-id (older builds x-codex-session-id); generic: x-session-id.
+const SESSION_ID_HEADERS = ['x-claude-code-session-id', 'session-id', 'session_id', 'x-codex-session-id', 'x-session-id'];
+// Lane headers: Claude Code marks subagent requests with x-claude-code-agent-id,
+// Codex sends the conversation thread as thread-id.
+const SESSION_LANE_HEADERS = ['x-claude-code-agent-id', 'thread-id'];
+
+function firstHeaderValue(req: Request, name: string): string | undefined {
+  const raw = req.headers[name];
+  const value = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  return value || undefined;
+}
+
+function toolNamesOf(tools: ReadonlyArray<unknown> | null | undefined): string[] {
+  const names: string[] = [];
+  for (const tool of tools ?? []) {
+    const t = tool as { name?: unknown; function?: { name?: unknown } } | null;
+    const name = t?.function?.name ?? t?.name;
+    if (typeof name === 'string' && name) names.push(name);
+  }
+  return names;
+}
+
+export function sessionScopeFor(
+  req: Request,
+  auth: ResolvedAuth,
+  opts: { promptCacheKey?: unknown; tools?: ReadonlyArray<unknown> | null } = {},
+): SessionScope {
+  let session: string | undefined;
+  for (const name of SESSION_ID_HEADERS) {
+    session = firstHeaderValue(req, name);
+    if (session) break;
+  }
+  if (!session && typeof opts.promptCacheKey === 'string' && opts.promptCacheKey.trim()) {
+    session = opts.promptCacheKey.trim();
+  }
+  let lane = 'main';
+  for (const name of SESSION_LANE_HEADERS) {
+    const value = firstHeaderValue(req, name);
+    if (value) { lane = value; break; }
+  }
+  return {
+    credential: auth.kind === 'profile' ? `profile:${auth.profileId}` : 'unified',
+    session,
+    lane,
+    toolNames: toolNamesOf(opts.tools),
+  };
+}
+
+/**
+ * A side request shares the main conversation's session and lane: Claude
+ * Code's compaction call, and its tool-less calls such as title or summary
+ * generation (its agent loop sends tools on every turn). It may read the
+ * conversation's sticky model but must not overwrite it, or the main agent's
+ * next turn jumps to whatever model happened to serve the side call (Bug 2).
+ */
+export function isStickySideRequest(req: Request, tools: ReadonlyArray<unknown> | null | undefined): boolean {
+  const compaction = firstHeaderValue(req, 'x-claude-code-compaction');
+  if (compaction && !/^(0|false|no)$/i.test(compaction)) return true;
+  return (tools?.length ?? 0) === 0 && firstHeaderValue(req, 'x-claude-code-session-id') !== undefined;
+}
+
+/** FREELLMAPI_SESSION_FINGERPRINT=first_message restores the pre-Bug-2
+ *  header-less key (first user message only). Default 'full'. */
+function sessionFingerprintMode(): 'full' | 'first_message' {
+  return process.env.FREELLMAPI_SESSION_FINGERPRINT?.trim().toLowerCase() === 'first_message' ? 'first_message' : 'full';
+}
+
+function scopedSessionKey(messages: ChatMessage[], scope: SessionScope, strategyKey?: string): string {
+  if (scope.session) {
+    const key = `ses:${scope.credential}:${scope.session}:${scope.lane}`;
+    return strategyKey ? `${key}::${strategyKey}` : key;
+  }
+  const firstUserIndex = messages.findIndex(m => m.role === 'user');
+  if (firstUserIndex === -1) return '';
+  const text = contentToString(messages[firstUserIndex]!.content ?? '');
+  if (!text) return '';
+  if (sessionFingerprintMode() === 'first_message') {
+    const payload = strategyKey ? `${text}::${strategyKey}` : text;
+    return crypto.createHash('sha1').update(payload).digest('hex');
+  }
+  // Header-less: the first user turn alone let two agents that open with the
+  // same text ("continue", a shared template) share one key. The system prompt
+  // before it and the tool set tell agents apart; the credential and lane keep
+  // profiles and threads apart.
+  const system = messages.slice(0, firstUserIndex)
+    .filter(m => m.role === 'system')
+    .map(m => contentToString(m.content ?? ''))
+    .join('\n');
+  const tools = [...scope.toolNames].sort().join('\n');
+  const digest = crypto.createHash('sha1')
+    .update(JSON.stringify([scope.credential, scope.lane, system, tools, text, strategyKey ?? '']))
+    .digest('hex');
+  return `fp:${digest}`;
+}
+
+/** Exported for tests: the key sticky routing, reasoning replay and context
+ *  handoff use for this conversation. */
+export function sessionKeyFor(messages: ChatMessage[], scope: SessionScope, strategyKey?: string): string {
+  return scopedSessionKey(messages, scope, strategyKey);
+}
+
+export function getSessionKey(messages: ChatMessage[], sessionIdHeader?: string | SessionScope, strategyKey?: string): string {
+  if (typeof sessionIdHeader === 'object' && sessionIdHeader !== null) {
+    return scopedSessionKey(messages, sessionIdHeader, strategyKey);
+  }
   if (sessionIdHeader) {
     return strategyKey ? `hdr:${sessionIdHeader}::${strategyKey}` : `hdr:${sessionIdHeader}`;
   }
@@ -289,7 +427,7 @@ function getSessionKey(messages: ChatMessage[], sessionIdHeader?: string, strate
   return crypto.createHash('sha1').update(payload).digest('hex');
 }
 
-export function getStickyModel(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string): number | undefined {
+export function getStickyModel(messages: ChatMessage[], sessionIdHeader?: string | SessionScope, strategyKey?: string): number | undefined {
   const hasAssistant = messages.some(m => m.role === 'assistant');
   if (!hasAssistant) return undefined;
 
@@ -306,7 +444,7 @@ export function getStickyModel(messages: ChatMessage[], sessionIdHeader?: string
   return entry.modelDbId;
 }
 
-export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessionIdHeader?: string, strategyKey?: string) {
+export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessionIdHeader?: string | SessionScope, strategyKey?: string) {
   const key = getSessionKey(messages, sessionIdHeader, strategyKey);
   if (!key) return;
   stickySessionMap.set(key, { modelDbId, lastUsed: Date.now() });
@@ -1603,6 +1741,8 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
         let headersSentEarly = false;
         const sendSseHeaders = () => {
           if (headersSentEarly) return;
+          // Bug 6: an earlier attempt's keep-alive ping already sent them.
+          if (res.headersSent) { headersSentEarly = true; return; }
           res.setHeader('Content-Type', 'text/event-stream');
           res.setHeader('Cache-Control', 'no-cache');
           res.setHeader('Connection', 'keep-alive');
@@ -1628,22 +1768,21 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
 
         // #1642: optional heartbeat for the silent reasoning window. A bare
         // SSE comment resets client idle watchdogs without committing content.
-        const keepaliveStop = startStreamKeepalive(streamKeepaliveMs(),
-          () => streamSettled,
-          () => {
-            sendSseHeaders();
-            // Bytes on the wire = the response can no longer fail over
-            // invisibly; stop the retry budget from cancelling it.
-            ctx.disarmHedge();
-            res.write(': keepalive\n\n');
-          });
+        // A ping carries no content: it neither commits the response nor
+        // disarms the retry budget, and a failure after it fails over (Bug 6).
+        const keepaliveMs = streamKeepaliveMs();
+        const ping = keepalivePinger(keepaliveMs, () => streamSettled || clientGone, () => {
+          sendSseHeaders();
+          res.write(': keepalive\n\n');
+        });
+        const keepaliveStop = startStreamKeepalive(keepaliveMs, () => streamSettled, ping);
 
         try {
           const gen = route.provider.streamChatCompletion(
             route.apiKey,
             messages,
             route.modelId,
-            { temperature, max_tokens, top_p, stop, contextBudget, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]) },
+            { temperature, max_tokens, top_p, stop, contextBudget, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]), onSseComment: ping },
             quotaContextForRoute(route, 'chat/completions'),
           );
 
@@ -1657,6 +1796,8 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
             const reasoning = streamReasoningText(chunk);
             if (ttfbMs === null && (text.length > 0 || reasoning.length > 0)) {
               ttfbMs = Date.now() - start;
+              // Bug 5: the first token proves the attempt alive.
+              ctx.disarmHedge();
             }
             const finish = (chunk as any)?.choices?.[0]?.finish_reason;
             if (finish) upstreamFinish = finish;
@@ -1718,10 +1859,9 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
           // client-abort branch stops the ladder without benching or an
           // error log row (the socket is gone; nothing to render).
           if (isClientAbortError(streamErr)) throw streamErr;
-          // headerSent = real content went out. headersSentEarly also counts:
-          // a #1642 keep-alive ping flushed the SSE headers, so the response
-          // is on the wire and this attempt can no longer fail over invisibly.
-          if (headerSent || headersSentEarly) {
+          // headerSent = real content went out. A keep-alive ping alone does
+          // not count (Bug 6): the next attempt can still answer.
+          if (headerSent) {
             console.error(`[Proxy] Mid-stream legacy completion error from ${route.displayName}:`, streamErr.message);
             const payload = { error: { message: `Provider error (${route.displayName}): stream interrupted`, type: 'stream_error' } };
             try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch { /* socket gone */ }
@@ -1839,7 +1979,7 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
     },
     onFatal: (route, err, attempt) => {
       setFallbackHeaders(res, attempt, attemptLog);
-      res.status(502).json({
+      sendProxyError(res, 502, {
         error: {
           message: `Provider error (${route.displayName}): ${sanitizeProviderErrorMessage(err.message)}`,
           type: 'provider_error',
@@ -1850,15 +1990,29 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
     onRoutingExhausted: (lastError, routeErr, exhaustion, info) => {
       setFallbackHeaders(res, info.attempts.length, info.attempts);
       setExhaustionHeaders(res, exhaustion);
-      res.status(exhaustion.status).json({ error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
+      sendProxyError(res, exhaustion.status, { error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
     },
     onExhausted: (exhaustion, info) => {
       setFallbackHeaders(res, info.attempts.length, info.attempts);
       setExhaustionHeaders(res, exhaustion);
-      res.status(exhaustion.status).json({ error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
+      sendProxyError(res, exhaustion.status, { error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
     },
   });
 });
+
+// Bug 6: a keep-alive ping may have flushed the SSE headers before every
+// attempt failed; the error can then only travel as an SSE error frame.
+function sendProxyError(res: Response, status: number, body: Record<string, unknown>): void {
+  if (!res.headersSent) {
+    res.status(status).json(body);
+    return;
+  }
+  try {
+    res.write(`data: ${JSON.stringify(body)}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } catch { /* socket gone */ }
+}
 
 proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   const start = Date.now();
@@ -2038,10 +2192,45 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // the unified key and for profiles without a prompt.
   messages = prependSystemPrompt(messages, auth.systemPrompt);
 
+  // Bug 3: close tool calls the client left without a result (an agent
+  // interrupted mid-tool) before routing, so strict providers don't 400 the
+  // whole chain and get benched for it.
+  const toolCallRepair = repairDanglingToolCalls(messages);
+  if (toolCallRepair.repaired > 0) {
+    messages = toolCallRepair.messages;
+    console.log(`[proxy] closed ${toolCallRepair.repaired} dangling tool call(s) with a synthetic result`);
+  }
+
+  // Client-disconnect fan-out: the flag stops the loop before the NEXT
+  // attempt; the AbortController (threaded to the provider as
+  // CompletionOptions.signal) additionally cancels the IN-FLIGHT upstream
+  // fetch and any body/stream read, so tokens stop burning and the in-flight
+  // lease frees immediately. 'close' also fires on normal completion —
+  // writableEnded distinguishes a real disconnect.
+  //
+  // This controller is declared before the Fusion branch because Fusion uses
+  // the same cancellation signal as the ordinary fallback loop below.
+  // Registered before the first await (image normalization below): a client
+  // that hangs up while the request is being prepared is noticed too.
+  let clientGone = false;
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientGone = true;
+      clientAbort.abort(newClientAbortError());
+    }
+  });
+
   // Downscale over-threshold inline images before estimation/routing so the
   // token budget, payload limits, and upstream transfer all see the shrunk
   // bytes (see lib/image-normalize.ts). Mutates the image blocks in place.
   await normalizeMessageImages(messages);
+  // The client may have hung up while the images were being resized: route
+  // nothing and spend no attempt on a socket nobody reads.
+  if (clientGone) {
+    console.log('[Proxy] client disconnected before routing; not starting the fallback loop');
+    return;
+  }
 
   // Token estimation is intentionally a heuristic (~4 chars per token). Used
   // for routing decisions (skip a model whose budget is too small) and for
@@ -2110,24 +2299,6 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     return;
   }
   max_tokens = budgetCheck.maxTokens;
-
-  // Client-disconnect fan-out: the flag stops the loop before the NEXT
-  // attempt; the AbortController (threaded to the provider as
-  // CompletionOptions.signal) additionally cancels the IN-FLIGHT upstream
-  // fetch and any body/stream read, so tokens stop burning and the in-flight
-  // lease frees immediately. 'close' also fires on normal completion —
-  // writableEnded distinguishes a real disconnect.
-  //
-  // This controller is declared before the Fusion branch because Fusion uses
-  // the same cancellation signal as the ordinary fallback loop below.
-  let clientGone = false;
-  const clientAbort = new AbortController();
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      clientGone = true;
-      clientAbort.abort(newClientAbortError());
-    }
-  });
 
   // ── Fusion: multi-model synthesis ──────────────────────────────────────────
   // The virtual "fusion" model fans the prompt out to a panel of diverse models
@@ -2377,11 +2548,13 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     // and persist the result on success below.
   }
 
-  // Optional client-managed session affinity (see getSessionKey). Express
-  // lower-cases header names; a repeated header arrives as an array — take
-  // the first value.
-  const rawSessionId = req.headers['x-session-id'];
-  const sessionIdHeader = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
+  // Optional client-managed session affinity (see sessionScopeFor): the
+  // credential, the client's session id and the agent lane together, so
+  // concurrent agents never share sticky, reasoning or handoff state.
+  const sessionScope = sessionScopeFor(req, auth, {
+    promptCacheKey: (req.body as { prompt_cache_key?: unknown } | undefined)?.prompt_cache_key,
+    tools,
+  });
 
   let resolvedChain: ResolvedChain | undefined;
   let strategyKey: string | undefined;
@@ -2396,7 +2569,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // be semantically wrong.
   const isAutoRouted = !requestedModel || isAutoModel(requestedModel);
   const handoffMode = isAutoRouted ? getContextHandoffMode() : ('off' as const);
-  const sessionKey = handoffMode !== 'off' ? getSessionKey(sessionMessages, sessionIdHeader, strategyKey) : '';
+  const sessionKey = handoffMode !== 'off' ? getSessionKey(sessionMessages, sessionScope, strategyKey) : '';
   if (handoffMode !== 'off' && sessionKey) {
     recordIncomingMessages(sessionKey, messages);
   }
@@ -2407,13 +2580,15 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // recording above, request logging, compression and the response cache all
   // keep seeing exactly what the client sent.
   //
-  // Header-less clients are covered: without x-session-id, getSessionKey hashes
-  // the FIRST user message, which does not change as the conversation grows —
-  // the same stability sticky sessions already rely on. Its known weakness is
-  // shared here: two conversations opening with identical text share a key, so
-  // the same-model + field-actually-missing gates below are what keep a
-  // mis-keyed restore from reaching a payload it does not belong in.
-  const reasoningSessionKey = getSessionKey(sessionMessages, sessionIdHeader, strategyKey);
+  // The key carries the credential and agent lane (Bug 2), so one agent's
+  // trace is never replayed into another's request. Header-less clients are
+  // keyed by their first user message, leading system prompt and tool names,
+  // which do not change as the conversation grows. The same-model +
+  // field-actually-missing gates below still guard a mis-keyed restore.
+  const reasoningSessionKey = getSessionKey(sessionMessages, sessionScope, strategyKey);
+  // Per-conversation provider state (Google's thought signatures) is scoped by
+  // this; no strategy in it, so switching profiles mid-conversation keeps it.
+  const conversationKey = getSessionKey(sessionMessages, sessionScope) || undefined;
   // A handoff can only fire when a prior model is on record for this session.
   // Check after recordIncomingMessages, which clears the prior model on a
   // fresh conversation. Stable across the retry loop (the prior model only
@@ -2439,10 +2614,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     // empty tier falls through to plain auto, as on /v1/messages.
     groupChain = aliasTierChain;
     stickyStrategyKey = `tier:${aliasTierChain[0]!.model_db_id}`;
-    const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+    const sticky = getStickyModel(sessionMessages, sessionScope, stickyStrategyKey);
     preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
   } else if (isAutoModel(requestedModel)) {
-    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey), resolvedChain?.chain);
+    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionScope, strategyKey), resolvedChain?.chain);
   } else if (requestedModel) {
     const db = getDb();
     // Unify ON: a requested id (canonical slug OR any provider's model_id) maps
@@ -2481,7 +2656,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         return;
       }
       stickyStrategyKey = requestedModel;
-      const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+      const sticky = getStickyModel(sessionMessages, sessionScope, stickyStrategyKey);
       // Only prefer the sticky member if it's actually IN this group — passing a
       // non-member as preferredModelDbId would make routeRequest inject an
       // off-group model and break strict pinning.
@@ -2506,7 +2681,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       }
     }
   } else {
-    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey), resolvedChain?.chain);
+    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionScope, strategyKey), resolvedChain?.chain);
   }
 
   // For analytics: the model id the client pinned, null when auto-routed
@@ -2662,6 +2837,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         let headersSentEarly = false;
         const sendSseHeaders = () => {
           if (headersSentEarly) return;
+          // Bug 6: an earlier attempt's keep-alive ping already sent them.
+          if (res.headersSent) { headersSentEarly = true; return; }
           res.setHeader('Content-Type', 'text/event-stream');
           res.setHeader('Cache-Control', 'no-cache');
           res.setHeader('Connection', 'keep-alive');
@@ -2701,23 +2878,22 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           res.write(frame);
         };
 
-        // #1642: optional heartbeat for the silent reasoning window. A bare
-        // SSE comment resets client idle watchdogs without committing content.
+        // #1642: heartbeat for the silent window. A bare SSE comment resets
+        // client idle watchdogs without committing content: an attempt that
+        // fails after a ping still fails over (Bug 6), so a ping neither
+        // commits the response nor disarms the retry budget.
         let streamSettled = false;
-        const keepaliveStop = startStreamKeepalive(streamKeepaliveMs(),
-          () => streamSettled,
-          () => {
-            sendSseHeaders();
-            // Bytes on the wire = the response can no longer fail over
-            // invisibly; stop the retry budget from cancelling it.
-            ctx.disarmHedge();
-            res.write(': keepalive\n\n');
-          });
+        const keepaliveMs = streamKeepaliveMs();
+        const ping = keepalivePinger(keepaliveMs, () => streamSettled || clientGone, () => {
+          sendSseHeaders();
+          res.write(': keepalive\n\n');
+        });
+        const keepaliveStop = startStreamKeepalive(keepaliveMs, () => streamSettled, ping);
 
         try {
           const gen = route.provider.streamChatCompletion(
             route.apiKey, outboundMessages, route.modelId,
-            { temperature, max_tokens, top_p, stop, tools, tool_choice, parallel_tool_calls, stream_options: parsed.data.stream_options, ...samplingParams, contextBudget, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]) },
+            { temperature, max_tokens, top_p, stop, tools, tool_choice, parallel_tool_calls, stream_options: parsed.data.stream_options, ...samplingParams, contextBudget, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]), onSseComment: ping, sessionKey: conversationKey },
             quotaContextForRoute(route, 'chat/completions'),
           );
 
@@ -2803,8 +2979,14 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             // reasoning models stream thinking long before the first answer
             // token, and the old code deferred ttfb until header flush (or left
             // it NULL on long-thinking turns that never flushed).
-            if (ttfbMs === null && (text.length > 0 || reasoning.length > 0)) {
+            // Bug 5: a tool-call delta is a first token too. Tool calls are
+            // buffered until the stream ends, so a long one used to stay
+            // "silent" and the retry budget cut it; any first token proves the
+            // attempt alive, so the hedge is disarmed here.
+            const toolCallDelta = (choice.delta?.tool_calls?.length ?? 0) > 0;
+            if (ttfbMs === null && (text.length > 0 || reasoning.length > 0 || toolCallDelta)) {
               ttfbMs = Date.now() - start;
+              ctx.disarmHedge();
             }
 
             if (text.length === 0) {
@@ -2868,11 +3050,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           // double-encoded arguments against the request's schemas, drop
           // calls whose args still aren't valid JSON.
           const schemas = toolSchemaMap(tools);
-          let syntheticStreamIds = 0;
           const completedCalls = [...toolCallAcc.entries()]
             .sort((a, b) => a[0] - b[0])
             .map(([, acc]) => ({
-              id: acc.id && acc.id.length > 0 ? acc.id : `call_stream_${++syntheticStreamIds}`,
+              id: acc.id && acc.id.length > 0 ? acc.id : syntheticToolCallId('stream'),
               type: 'function' as const,
               function: { name: acc.name, arguments: repairToolArguments(acc.args || '{}', schemas.get(acc.name)) },
             }))
@@ -2888,7 +3069,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
               if (!rescue.calls) throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${heldText.slice(0, 120)}`);
               let rescuedIds = 0;
               for (const c of rescue.calls) {
-                completedCalls.push({ id: `call_rescued_${++rescuedIds}`, type: 'function', function: { name: c.name, arguments: repairToolArguments(c.arguments, schemas.get(c.name)) } });
+                rescuedIds++;
+                completedCalls.push({ id: syntheticToolCallId('rescued'), type: 'function', function: { name: c.name, arguments: repairToolArguments(c.arguments, schemas.get(c.name)) } });
               }
               heldText = rescue.cleanText;
               console.log(`[Proxy] Rescued ${rescuedIds} inline tool call(s) from ${route.displayName} into structured tool_calls`);
@@ -3052,7 +3234,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             });
           }
 
-          setStickyModel(sessionMessages, route.modelDbId, sessionIdHeader, stickyStrategyKey);
+          setStickyModel(sessionMessages, route.modelDbId, sessionScope, stickyStrategyKey);
           if (handoffMode !== 'off' && sessionKey) recordSuccessfulModel({ sessionKey, modelKey });
           // #797: remember this turn's thinking trace so the next request from
           // the same session can restore it (clients strip it on replay).
@@ -3077,10 +3259,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           // client-abort branch stops the ladder without benching or an
           // error log row (the socket is gone; nothing to render).
           if (isClientAbortError(streamErr)) throw streamErr;
-          // headerSent = real content went out. headersSentEarly also counts:
-          // a #1642 keep-alive ping flushed the SSE headers, so the response
-          // is on the wire and this attempt can no longer fail over invisibly.
-          if (headerSent || headersSentEarly) {
+          // headerSent = real content went out. A keep-alive ping alone does
+          // not count (Bug 6): it carried no content, so the next attempt can
+          // still answer on the same SSE stream.
+          if (headerSent) {
             // Mid-stream error after real payload reached the client — finish
             // the SSE response honestly instead of leaving the client hanging.
             console.error(`[Proxy] Mid-stream error from ${route.displayName}:`, streamErr.message);
@@ -3113,7 +3295,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       } else {
         const result = await route.provider.chatCompletion(
           route.apiKey, outboundMessages, route.modelId,
-          { temperature, max_tokens, top_p, stop, tools, tool_choice, parallel_tool_calls, ...samplingParams, contextBudget, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]) },
+          { temperature, max_tokens, top_p, stop, tools, tool_choice, parallel_tool_calls, ...samplingParams, contextBudget, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]), sessionKey: conversationKey },
           quotaContextForRoute(route, 'chat/completions'),
         );
 
@@ -3170,8 +3352,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
               throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${respText.slice(0, 120)}`);
             }
             const schemas = toolSchemaMap(tools);
-            respMsg.tool_calls = rescue.calls.map((c, i) => ({
-              id: `call_rescued_${i + 1}`,
+            respMsg.tool_calls = rescue.calls.map(c => ({
+              id: syntheticToolCallId('rescued'),
               type: 'function' as const,
               function: { name: c.name, arguments: repairToolArguments(c.arguments, schemas.get(c.name)) },
             }));
@@ -3260,7 +3442,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         // from (set to the requested model id at the top of the loop). Matches the
         // streaming success path; without it, "prefer last successful provider"
         // is lost for non-streaming group-pinned sessions. (#341 review)
-        setStickyModel(sessionMessages, route.modelDbId, sessionIdHeader, stickyStrategyKey);
+        setStickyModel(sessionMessages, route.modelDbId, sessionScope, stickyStrategyKey);
         if (handoffMode !== 'off' && sessionKey) recordSuccessfulModel({ sessionKey, modelKey });
 
         res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
@@ -3353,7 +3535,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     onFatal: (route, err, attempt) => {
       // Non-retryable error (bare 4xx, etc.): don't retry.
       setFallbackHeaders(res, attempt, attemptLog);
-      res.status(502).json({
+      sendProxyError(res, 502, {
         error: {
           message: `Provider error (${route.displayName}): ${sanitizeProviderErrorMessage(err.message)}`,
           type: 'provider_error',
@@ -3365,12 +3547,12 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       // No more models available.
       setFallbackHeaders(res, info.attempts.length, info.attempts);
       setExhaustionHeaders(res, exhaustion);
-      res.status(exhaustion.status).json({ error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
+      sendProxyError(res, exhaustion.status, { error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
     },
     onExhausted: (exhaustion, info) => {
       setFallbackHeaders(res, info.attempts.length, info.attempts);
       setExhaustionHeaders(res, exhaustion);
-      res.status(exhaustion.status).json({ error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
+      sendProxyError(res, exhaustion.status, { error: exhaustionErrorPayload(exhaustion), execution_id: requestGroupId });
     },
   });
 });

@@ -55,7 +55,7 @@ import {
   isStreamTruncatedError,
 } from './error-classify.js';
 import { sanitizeProviderErrorMessage, summarizeAttemptError } from './error-redaction.js';
-import { benchForTools, clearToolRejections, noteToolRejection, toolCapabilityKey } from './tool-capability.js';
+import { clearToolRejections, noteToolRejection, toolCapabilityKey } from './tool-capability.js';
 import { parseProviderReportedSize } from './provider-size-parser.js';
 import { checkKeyHealth, markKeyHealthyFromRequest } from '../services/health.js';
 import { noteModelRetirementSignal } from '../services/model-retirement.js';
@@ -65,7 +65,7 @@ import { getRequestTrace, newRequestTrace, runWithRequestTrace, type AttemptOutc
 import { logRequest, persistRequestAttempts } from './request-log.js';
 import { withKeyProxy } from './proxy.js';
 import { getEndpointTimeBudgetMs } from './ttfb-budget.js';
-import { learnOutputCapFromError, learnedOutputCap } from './output-cap.js';
+import { learnOutputCapFromError, learnedOutputCap, parseMaxTokensCeiling } from './output-cap.js';
 
 // Every surface caps failover hops at the same number.
 export const FALLBACK_MAX_RETRIES = 20;
@@ -190,6 +190,20 @@ export const REASONING_HOLD_MAX_MS = 15_000;
 export const HEDGE_BENCH_MIN_SILENT_FRACTION = 0.75;
 export const FALLBACK_TIME_BUDGET_SETTING = 'fallback_time_budget_ms';
 
+// Bug 6: one deadline for the FIRST BYTE across all attempts of a request, the
+// first two included (the retry budget above exempts those, #751). Without it
+// a request could sit through two silent attempts of a full provider timeout
+// each. Counted from the start of the fallback loop; an attempt's first token
+// (ctx.disarmHedge) stops it. FALLBACK_FIRST_BYTE_DEADLINE_MS, 0 = off.
+export const DEFAULT_FIRST_BYTE_DEADLINE_MS = 240_000;
+
+export function firstByteDeadlineMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.FALLBACK_FIRST_BYTE_DEADLINE_MS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_FIRST_BYTE_DEADLINE_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_FIRST_BYTE_DEADLINE_MS;
+}
+
 export function getFallbackTimeBudgetMs(): number {
   let stored: string | undefined;
   try {
@@ -243,6 +257,13 @@ export interface FallbackState {
   // MODEL_NOT_FOUND_PLATFORM_LIMIT distinct misses the platform joins
   // skipPlatforms for the rest of the request.
   modelNotFoundPlatforms: Map<string, Set<number>>;
+  // Bug 3: platforms that answered a client-shaped 400 (isClientShapedBadRequest)
+  // to THIS request, and those failures' cross-request bookkeeping (cooldown,
+  // model failure window, penalties), held back until the request ends. If a
+  // second platform agrees the request is malformed, nobody is benched for it;
+  // otherwise runFallbackLoop applies the held bookkeeping as before.
+  clientErrorPlatforms?: Set<string>;
+  deferredBadRequests?: Array<{ route: RouteResult; err: any; now: number; skipKeys: Set<string> }>;
 }
 
 /** Total for the next dispatch. Input-only observations still need output space. */
@@ -256,6 +277,78 @@ export function fallbackRoutingTokens(state: FallbackState, estimatedTotal: numb
 
 export function newFallbackState(): FallbackState {
   return { skipKeys: new Set<string>(), skipModels: new Set<number>(), skipPlatforms: new Set<string>(), modelNotFoundPlatforms: new Map() };
+}
+
+// ── Client-caused 400s (Bug 3) ───────────────────────────────────────────────
+// One malformed request (an agent interrupted mid-tool leaves a tool call with
+// no result) drew a 400 from every candidate, and every 400 cost that
+// model+key a cooldown and a model-failure count: a single bad request benched
+// models for every agent on the gateway. When DIFFERENT platforms reject the
+// same request this way, the request is the problem: stop, answer 400, and
+// bench nobody.
+export const DEFAULT_CLIENT_ERROR_PLATFORMS = 2;
+
+/** How many different platforms must answer a client-shaped 400 before the
+ *  request counts as malformed. FREELLMAPI_CLIENT_ERROR_PLATFORMS; 0 turns the
+ *  rule off (every 400 fails over and is booked as before). */
+export function clientErrorPlatformThreshold(): number {
+  const raw = process.env.FREELLMAPI_CLIENT_ERROR_PLATFORMS?.trim();
+  if (raw) {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 0) return n;
+  }
+  return DEFAULT_CLIENT_ERROR_PLATFORMS;
+}
+
+// 400s that say nothing about the request's validity: the model failed its own
+// generation, or this provider lacks a feature another provider may have.
+const NOT_CLIENT_FAULT_400_HINTS = [
+  'tool_use_failed', 'failed_generation', 'failed to call a function', 'json_validate_failed',
+  'not supported', 'unsupported', 'does not support', "doesn't support", 'not available',
+];
+
+/** An upstream HTTP 400 that blames the request itself: not a size or
+ *  max_tokens-ceiling complaint, a degraded deployment, a missing model, a
+ *  capability mismatch, a model-side generation failure, or an adapter's own
+ *  "cannot serve this" (providerRejection 'request'/'model'). */
+export function isClientShapedBadRequest(err: any): boolean {
+  if (err?.status !== 400 || err?.providerRejection !== 'upstream') return false;
+  if (isContextTooLargeError(err) || isProviderDegradedError(err) || isModelNotFoundError(err)) return false;
+  if (parseMaxTokensCeiling(err?.message) != null) return false;
+  const msg = String(err?.message ?? '').toLowerCase();
+  return !NOT_CLIENT_FAULT_400_HINTS.some(hint => msg.includes(hint));
+}
+
+/** The 400 rendered when enough different platforms rejected the request. */
+export function clientRejectedRequestError(lastError: any, attempts: AttemptRecord[], platforms: ReadonlySet<string>): ExhaustionBody {
+  const safeLastError = sanitizeProviderErrorMessage(lastError?.message);
+  const trail = attempts.length > 0 ? ` Attempt trail: ${formatAttemptTrail(attempts)}.` : '';
+  return {
+    kind: 'bad_request',
+    status: 400,
+    type: 'invalid_request_error',
+    code: 'provider_rejected_request',
+    message: `${platforms.size} different providers (${[...platforms].join(', ')}) rejected this request as invalid (HTTP 400), ` +
+      'so failover stopped and no provider was benched for it. The request itself looks malformed.' +
+      `${trail} Last error: ${safeLastError}`,
+  };
+}
+
+/** Apply the bookkeeping held back for client-shaped 400s once the request
+ *  ended without enough platforms agreeing it was malformed. Never throws. */
+function flushDeferredBadRequests(state: FallbackState): void {
+  const deferred = state.deferredBadRequests;
+  if (!deferred || deferred.length === 0) return;
+  state.deferredBadRequests = [];
+  for (const { route, err, now, skipKeys } of deferred) {
+    try {
+      // The keys failed up to THIS failure, as the immediate booking saw them:
+      // the #454 demotion gate must not count failures that came after it.
+      recordRetryableFailure(route, err, { ...state, skipKeys }, now);
+    } catch (bookErr) {
+      console.error('[FallbackLoop] deferred 400 bookkeeping failed:', bookErr);
+    }
+  }
 }
 
 // DISTINCT model_not_found hops on one platform, within one request, before the
@@ -709,16 +802,19 @@ export function recordAuthFailure(route: RouteResult, state: FallbackState): voi
  * (the provider's usage.total_tokens for non-stream, an estimate for stream).
  */
 export function recordUpstreamSuccess(route: RouteResult, rateLimitTokens: number, state?: FallbackState): void {
-  // A tool-carrying request that was served proves two things (#1230): this
-  // model does handle tools, and the request itself was well-formed, so the
-  // models that answered it with a 400 earlier in this chain are the ones at
-  // fault. Defer those for tool requests without waiting for more evidence.
+  // A tool-carrying request that was served proves this model does handle
+  // tools (#1230), so its own rejection record is cleared. It does NOT condemn
+  // the models that answered the same request with a 400 earlier in the chain
+  // (Bug 4): a 400 can come from a strictness the winner happens to tolerate,
+  // and benching on one request let a single odd turn push a healthy model to
+  // the back for every agent for hours. Those rejections were already counted
+  // by noteToolRejection, which benches only after TOOL_REJECTION_LIMIT
+  // distinct requests.
   if (state?.wantsTools === true) {
-    const winner = toolCapabilityKey(route.platform, route.modelId, route.endpointScope);
-    clearToolRejections(winner);
-    for (const tk of state.toolRejects ?? []) if (tk !== winner) benchForTools(tk);
+    clearToolRejections(toolCapabilityKey(route.platform, route.modelId, route.endpointScope));
   }
-  recordRequest(route.platform, route.modelId, route.keyId);
+  // At the time it was sent: one per-minute slot, counted once (see recordRequest).
+  recordRequest(route.platform, route.modelId, route.keyId, route.leasedAt);
   recordTokens(route.platform, route.modelId, route.keyId, rateLimitTokens);
   recordSuccess(route.modelDbId);
   // A served request proves the model+key can complete: the empty-completion
@@ -888,10 +984,13 @@ export function formatAttemptTrail(attempts: AttemptRecord[]): string {
  * knowable while headers are still open, on either path.
  */
 export function setFallbackHeaders(
-  res: { setHeader(name: string, value: string): void },
+  res: { setHeader(name: string, value: string): void; headersSent?: boolean },
   failedAttempts: number,
   trail: AttemptRecord[] | undefined,
 ): void {
+  // A keep-alive ping may have flushed the headers already (Bug 6); a late
+  // setHeader would throw, and the trail can no longer travel as a header.
+  if (res.headersSent) return;
   if (failedAttempts > 0) res.setHeader('X-Fallback-Attempts', String(failedAttempts));
   if (trail && trail.length > 0) {
     const value = trail
@@ -951,11 +1050,11 @@ export function exhaustionErrorPayload(body: ExhaustionBody): { message: string;
  * never on a committed SSE stream).
  */
 export function setExhaustionHeaders(
-  res: { setHeader(name: string, value: string): void },
+  res: { setHeader(name: string, value: string): void; headersSent?: boolean },
   body: ExhaustionBody,
   now = Date.now(),
 ): void {
-  if (body.retryAtMs == null) return;
+  if (body.retryAtMs == null || res.headersSent) return;
   res.setHeader('Retry-After', String(Math.max(0, Math.ceil((body.retryAtMs - now) / 1000))));
 }
 
@@ -964,6 +1063,9 @@ export interface ExhaustionContext {
   // True when the wall-clock retry budget stopped the loop before maxRetries.
   timedOut?: boolean;
   budgetMs?: number;
+  // True when the overall first-byte deadline (Bug 6) stopped the loop; then
+  // budgetMs carries that deadline.
+  firstByteDeadline?: boolean;
   // Set (to the failure count) when the circuit-breaker guardrail stopped the
   // loop; renders as a 503 instead of a rate-limit exhaustion.
   breakerFails?: number;
@@ -1014,7 +1116,9 @@ export function exhaustedRetryError(lastError: any, maxRetries?: number, ctx?: E
   const safeLastError = sanitizeProviderErrorMessage(lastError?.message);
   const attempts = ctx?.attempts ?? [];
   const trail = attempts.length > 0 ? ` Attempt trail: ${formatAttemptTrail(attempts)}.` : '';
-  const budgetNote = ctx?.timedOut
+  const budgetNote = ctx?.timedOut && ctx.firstByteDeadline
+    ? ` (stopped: no first byte within ${Math.round((ctx.budgetMs ?? 0) / 1000)}s across all attempts; raise FALLBACK_FIRST_BYTE_DEADLINE_MS to wait longer)`
+    : ctx?.timedOut
     ? ` (stopped early: retry time budget ${Math.round((ctx.budgetMs ?? 0) / 1000)}s exceeded — one failover hop is always allowed, and past that the budget stops starting further retries and cancels an attempt still waiting on its first byte; raise FALLBACK_TIME_BUDGET_MS or the fallback_time_budget_ms setting to allow a longer failover chain)`
     : '';
   const everyAttempt = (cls: AttemptErrorClass | ReadonlySet<AttemptErrorClass>): boolean =>
@@ -1428,6 +1532,7 @@ export async function runFallbackLoop(hooks: FallbackHooks): Promise<void> {
   try {
     await runWithRequestTrace(trace, () => runFallbackLoopAttempts(hooks, trace));
   } finally {
+    flushDeferredBadRequests(hooks.state);
     persistRequestAttempts(trace);
   }
 }
@@ -1436,6 +1541,8 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
   const maxRetries = hooks.maxRetries ?? FALLBACK_MAX_RETRIES;
   const baseBudgetMs = hooks.timeBudgetMs ?? getFallbackTimeBudgetMs();
   const startedAt = Date.now();
+  const deadlineMs = firstByteDeadlineMs();
+  const deadlineAt = deadlineMs > 0 ? startedAt + deadlineMs : Infinity;
   const attempts: AttemptRecord[] = hooks.attemptLog ?? [];
   const keyOrdinals = new Map<string, number>();
   const keyOrdinal = (route: RouteResult): number => {
@@ -1523,6 +1630,13 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
       );
       return;
     }
+    if (Date.now() >= deadlineAt) {
+      hooks.onExhausted(
+        exhaustedRetryError(lastError, maxRetries, { attempts, timedOut: true, budgetMs: deadlineMs, firstByteDeadline: true }),
+        { attempts, timedOut: true },
+      );
+      return;
+    }
 
     // Per-attempt trace record: pushed exactly once per dispatched attempt, on
     // whichever exit the attempt takes. startOffsetMs/durationMs bracket the
@@ -1562,17 +1676,29 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
     // because past that point cancelling would truncate a healthy response and
     // buy nothing: a committed stream can no longer fail over anyway. Slow is
     // not the same as stalled, and only stalled is worth killing.
+    // Set once dispatch reports the attempt alive (Bug 5): a hedge abort of
+    // such an attempt is never evidence of a stalled route.
+    let attemptAlive = false;
     const disarmHedge = () => {
+      attemptAlive = true;
       if (hedgeTimer) {
         clearTimeout(hedgeTimer);
         hedgeTimer = undefined;
       }
     };
-    if (attempt > 1 && budgetMs > 0 && hooks.abortInFlight) {
-      const remaining = budgetMs - (Date.now() - startedAt);
+    // The first-byte deadline (Bug 6) covers every attempt, the first two
+    // included; whichever of the two fires first aborts the attempt.
+    const budgetAt = attempt > 1 && budgetMs > 0 ? startedAt + budgetMs : Infinity;
+    const hedgeAt = Math.min(budgetAt, deadlineAt);
+    let hedgeIsDeadline = false;
+    if (hedgeAt !== Infinity && hooks.abortInFlight) {
+      const remaining = hedgeAt - Date.now();
       if (remaining > 0) {
+        hedgeIsDeadline = deadlineAt < budgetAt;
         hedgeTimer = setTimeout(() => {
-          console.log(`[FallbackLoop] retry time budget (${budgetMs}ms) expired with no first byte on ${route.platform}/${route.modelId} — aborting stalled upstream`);
+          console.log(hedgeIsDeadline
+            ? `[FallbackLoop] first-byte deadline (${deadlineMs}ms) expired with no first byte on ${route.platform}/${route.modelId} — aborting stalled upstream`
+            : `[FallbackLoop] retry time budget (${budgetMs}ms) expired with no first byte on ${route.platform}/${route.modelId} — aborting stalled upstream`);
           hooks.abortInFlight?.();
         }, remaining);
       }
@@ -1627,7 +1753,7 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
       if (isHedgeAbortError(err)) {
         const elapsedMs = Date.now() - startedAt;
         const attemptElapsedMs = Date.now() - attemptStartedAt;
-        const ownedWholeBudget = budgetMs > 0
+        const ownedWholeBudget = !attemptAlive && budgetMs > 0
           && attemptElapsedMs >= budgetMs * HEDGE_BENCH_MIN_SILENT_FRACTION;
         if (ownedWholeBudget) {
           hooks.logFailure(route, err, attempt);
@@ -1635,7 +1761,9 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
         }
         console.log(`[FallbackLoop] retry time budget expired mid-attempt on ${route.platform}/${route.modelId} after ${(elapsedMs / 1000).toFixed(1)}s — rendering timedOut exhaustion ${ownedWholeBudget ? `and benching the route (silent for the whole ${budgetMs}ms budget)` : 'without benching'}`);
         hooks.onExhausted(
-          exhaustedRetryError(lastError, maxRetries, { attempts, timedOut: true, budgetMs }),
+          exhaustedRetryError(lastError, maxRetries, hedgeIsDeadline
+            ? { attempts, timedOut: true, budgetMs: deadlineMs, firstByteDeadline: true }
+            : { attempts, timedOut: true, budgetMs }),
           { attempts, timedOut: true },
         );
         traceAttempt('timeout', err);
@@ -1653,6 +1781,29 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
         continue;
       }
       if (isRetryableError(err)) {
+        // Bug 3: a 400 that blames the request. Count the platform; once
+        // enough DIFFERENT platforms agree, answer 400 and bench nobody. Until
+        // then skip just this key for the request and hold the cross-request
+        // bookkeeping (runFallbackLoop applies it when the request ends).
+        const clientThreshold = clientErrorPlatformThreshold();
+        if (clientThreshold > 0 && isClientShapedBadRequest(err)) {
+          const platforms = (hooks.state.clientErrorPlatforms ??= new Set<string>());
+          platforms.add(route.platform);
+          const errorClass = classifyAttemptError(err);
+          attempts.push({ platform: route.platform, modelId: route.modelId, keyOrdinal: keyOrdinal(route), errorClass });
+          traceAttempt(errorClass, err);
+          lastError = err;
+          if (platforms.size >= clientThreshold) {
+            hooks.state.deferredBadRequests = [];
+            console.log(`[FallbackLoop] ${platforms.size} different platforms (${[...platforms].join(', ')}) rejected the request with HTTP 400 — treating it as a client error: no further failover, no cooldowns`);
+            hooks.onExhausted(clientRejectedRequestError(err, attempts, platforms), { attempts, timedOut: false });
+            return;
+          }
+          hooks.state.skipKeys.add(`${route.platform}:${route.modelId}:${route.keyId}`);
+          (hooks.state.deferredBadRequests ??= []).push({ route, err, now: Date.now(), skipKeys: new Set(hooks.state.skipKeys) });
+          if (stopIfBreakerTripped()) return;
+          continue;
+        }
         const exempt = recordRetryableFailure(route, err, hooks.state);
         // An in-band provider error that arrives only after the attempt has
         // silently consumed most of the operator's whole budget (#1218 Gap 3:
